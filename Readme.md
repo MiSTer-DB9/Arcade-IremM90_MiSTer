@@ -9,12 +9,12 @@ MiSTer FPGA core for the [Irem M90](https://www.system16.com/hardware.php?id=746
 |---|---|---|
 |[Bomber Man](https://en.wikipedia.org/wiki/Bomberman)|Japan, US, World|Also known as _Dyna Blaster_ in Europe and _Atomic Punk_ in the US.|
 |[Bomber Man World](https://en.wikipedia.org/wiki/Bomber_Man_World)|Japan|Also known as _New Dyna Blaster - Global Quest_ in Europe and _New Atomic Punk - Global Quest_ in the US.|
+|Risky Challenge|World, Japan|Also known as _Gussun Oyoyo_ in Japan.|
 
 
 ## Currently Unsupported Games
 |Name|Notes|
 |---|---|
-|Risky Challenge / Gussun Oyoyo|Graphical issues.|
 |Hasamu|Uses alternative video timing.|
 |Quiz F1 1-2 Finish|Bank switching.|
 |Match It II/Shisensho II|Uses alternative video timing.|

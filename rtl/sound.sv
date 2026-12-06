@@ -59,18 +59,36 @@ module sound (
     input [7:0] bram_data,
     input [19:0] bram_addr,
     input bram_z80_cs,
-    input bram_sample_cs
+
+    // sample ROM in SDRAM
+    input clk_ram,
+    output [24:0] sdr_sample_addr,
+    input [63:0] sdr_sample_data,
+    output sdr_sample_req,
+    input sdr_sample_rdy,
+    input sample_flush,
+
+    // savestates
+    ssbus_if.slave ssbus_ram,
+    ssbus_if.slave ssbus_regs,
+    ssbus_if.slave ssbus_z80,
+    ssbus_if.slave ssbus_jt51
 );
 
 
 wire ce_1_7m, ce_3_5m;
+wire [13:0] jt51_cen_state;
 jtframe_frac_cen #(2) jt51_cen
 (
     .clk(clk),
     .cen_in(~paused),
     .n(10'd63),
     .m(10'd704),
-    .cen({ce_1_7m, ce_3_5m})
+    .cen({ce_1_7m, ce_3_5m}),
+    .cenb(),
+    .ss_state(jt51_cen_state),
+    .ss_wr(ssbus_regs.access(SSIDX_SOUND_REGS) & ssbus_regs.write & ssbus_regs.addr[2:0] == 3'd5),
+    .ss_din(ssbus_regs.data[13:0])
 );
 
 
@@ -78,25 +96,51 @@ wire [7:0] ram_rom_dout;
 
 wire ram_write = &z80_addr[15:12] & ~z80_mreq_n & ~z80_wr_n;
 
+// The savestate streamer takes the port while it reads or writes this section (the Z80 is
+// paused; a write it holds through the pause rewrites the byte the state has for it)
+wire [15:0] snd_ram_addr;
+wire [7:0] snd_ram_data;
+wire snd_ram_we;
+
+ram_ss_adaptor #(.WIDTH(8), .WIDTHAD(16), .SS_IDX(SSIDX_SOUND_RAM)) sound_ram_ss(
+    .clk(clk),
+    .wren_in((bram_z80_cs & bram_wr) | ram_write),
+    .addr_in(bram_z80_cs ? bram_addr[15:0] : z80_addr),
+    .data_in(bram_z80_cs ? bram_data : z80_dout),
+    .wren_out(snd_ram_we),
+    .addr_out(snd_ram_addr),
+    .data_out(snd_ram_data),
+    .q(ram_rom_dout),
+    .ssbus(ssbus_ram)
+);
+
 singleport_ram #(.widthad(16), .width(8), .name("SND")) sound_ram_rom(
     .clock(clk),
-    .address(bram_z80_cs ? bram_addr[15:0] : z80_addr),
+    .address(snd_ram_addr),
     .q(ram_rom_dout),
-    .wren((bram_z80_cs & bram_wr) | ram_write),
-    .data(bram_z80_cs ? bram_data : z80_dout)
+    .wren(snd_ram_we),
+    .data(snd_ram_data)
 );
 
 reg [17:0] sample_addr;
 wire [7:0] sample_data;
 reg sample_play = 0;
 
-singleport_ram #(.widthad(17), .width(8), .name("SAM")) sample_rom(
-    .clock(clk),
-    .address(bram_sample_cs ? bram_addr[16:0] : sample_addr[16:0]),
-    .q(sample_data),
-    .wren((bram_sample_cs & bram_wr)),
-    .data(bram_data)
+wire sample_valid;
+
+sample_cache sample_cache(
+    .clk(clk),
+    .clk_ram(clk_ram),
+    .flush(reset | sample_flush),
+    .addr(sample_addr),
+    .data(sample_data),
+    .valid(sample_valid),
+    .sdr_addr(sdr_sample_addr),
+    .sdr_data(sdr_sample_data),
+    .sdr_req(sdr_sample_req),
+    .sdr_rdy(sdr_sample_rdy)
 );
+
 
 wire [7:0] ym_dout;
 
@@ -108,6 +152,10 @@ wire z80_iorq_n, z80_rd_n, z80_wr_n, z80_mreq_n, z80_m1_n;
 wire [15:0] z80_addr;
 wire [7:0] z80_din;
 wire [7:0] z80_dout;
+
+// A read of the sample port (84h) waits while its byte is still being fetched
+wire sample_port_rd = ~m99 & ~z80_iorq_n & ~z80_rd_n & z80_m1_n & z80_addr[7:0] == 8'h84;
+wire z80_wait_n = ~(sample_port_rd & ~sample_valid);
 
 always_comb begin
     z80_din = 8'hff;
@@ -134,27 +182,90 @@ always_comb begin
     end
 end
 
-T80s z80(
-    .RESET_n(~reset),
-    .CLK(clk),
-    .CEN(ce_3_5m),
+`ifdef USE_AUTO_SS
+wire [31:0] z80_ss_in, z80_ss_out;
+wire z80_ss_wr, z80_ss_rd, z80_ss_ack;
+wire [15:0] z80_ss_state_idx;
+wire [7:0] z80_ss_device_idx;
 
-    .INT_n(ym_irq_n & ~snd_latch_ready),
-    .NMI_n(~z80_nmi),
+auto_save_adaptor2 #(.SS_IDX(SSIDX_Z80)) z80_ss_adaptor(
+    .clk(clk),
+    .ssbus(ssbus_z80),
+    .rd(z80_ss_rd),
+    .wr(z80_ss_wr),
+    .ack(z80_ss_ack),
+    .device_idx(z80_ss_device_idx),
+    .state_idx(z80_ss_state_idx),
+    .wr_data(z80_ss_in),
+    .rd_data(z80_ss_out)
+);
+`endif
 
-    .M1_n(z80_m1_n),
-    .MREQ_n(z80_mreq_n),
-    .IORQ_n(z80_iorq_n),
-    .RD_n(z80_rd_n),
-    .WR_n(z80_wr_n),
+tv80s z80(
+`ifdef USE_AUTO_SS
+    .auto_ss_rd(z80_ss_rd),
+    .auto_ss_wr(z80_ss_wr),
+    .auto_ss_device_idx(z80_ss_device_idx),
+    .auto_ss_state_idx(z80_ss_state_idx),
+    .auto_ss_base_device_idx(8'd0),
+    .auto_ss_data_in(z80_ss_in),
+    .auto_ss_data_out(z80_ss_out),
+    .auto_ss_ack(z80_ss_ack),
+`endif
+    .reset_n(~reset),
+    .clk(clk),
+    .cen(ce_3_5m),
+    .wait_n(z80_wait_n),
+
+    .int_n(ym_irq_n & ~snd_latch_ready),
+    .nmi_n(~z80_nmi),
+    .busrq_n(1'b1),
+
+    .m1_n(z80_m1_n),
+    .mreq_n(z80_mreq_n),
+    .iorq_n(z80_iorq_n),
+    .rd_n(z80_rd_n),
+    .wr_n(z80_wr_n),
+    .rfsh_n(),
+    .halt_n(),
+    .busak_n(),
     .A(z80_addr),
-    .DI(z80_din),
-    .DO(z80_dout)
+    .di(z80_din),
+    .dout(z80_dout)
 );
 
 wire [15:0] ym_audio;
 
+`ifdef USE_AUTO_SS
+wire [31:0] jt51_ss_in, jt51_ss_out;
+wire jt51_ss_wr, jt51_ss_rd, jt51_ss_ack;
+wire [15:0] jt51_ss_state_idx;
+wire [7:0] jt51_ss_device_idx;
+
+auto_save_adaptor2 #(.SS_IDX(SSIDX_JT51)) jt51_ss_adaptor(
+    .clk(clk),
+    .ssbus(ssbus_jt51),
+    .rd(jt51_ss_rd),
+    .wr(jt51_ss_wr),
+    .ack(jt51_ss_ack),
+    .device_idx(jt51_ss_device_idx),
+    .state_idx(jt51_ss_state_idx),
+    .wr_data(jt51_ss_in),
+    .rd_data(jt51_ss_out)
+);
+`endif
+
 jt51 ym2151(
+`ifdef USE_AUTO_SS
+    .auto_ss_rd(jt51_ss_rd),
+    .auto_ss_wr(jt51_ss_wr),
+    .auto_ss_device_idx(jt51_ss_device_idx),
+    .auto_ss_state_idx(jt51_ss_state_idx),
+    .auto_ss_base_device_idx(8'd0),
+    .auto_ss_data_in(jt51_ss_in),
+    .auto_ss_data_out(jt51_ss_out),
+    .auto_ss_ack(jt51_ss_ack),
+`endif
     .rst(reset),
     .clk(clk),
     .cen(ce_3_5m),
@@ -191,7 +302,10 @@ always @(posedge clk) begin
         // 4Mhz signal is divided by the 74LS161 counters IC71 and IC72
         // Here since we have a 40Mhz sys_clk, we divide by 5120
         nmi_counter <= nmi_counter + 14'd1;
-        if (nmi_counter == 14'd5119) begin
+        if (nmi_counter == 14'd5119 && m99 && sample_play && ~sample_valid) begin
+            // the next sample byte is still being fetched: hold the tick until it is cached
+            nmi_counter <= nmi_counter;
+        end else if (nmi_counter == 14'd5119) begin
             if (m99) begin
                 if (sample_data == 8'd0 || ~sample_play) begin
                     sample_play <= 0;
@@ -240,6 +354,38 @@ always @(posedge clk) begin
                     endcase
                 end
             end
+        end
+    end
+
+    // savestate restore (the block above is frozen by the pause)
+    if (ssbus_regs.access(SSIDX_SOUND_REGS) & ssbus_regs.write) begin
+        case (ssbus_regs.addr[2:0])
+        3'd0: snd_latch <= ssbus_regs.data[7:0];
+        3'd1: {snd_latch_ready, z80_nmi, sample_play, z80_iorq_n_old} <= ssbus_regs.data[3:0];
+        3'd2: nmi_counter <= ssbus_regs.data[13:0];
+        3'd3: sample_addr <= ssbus_regs.data[17:0];
+        3'd4: sample_out <= ssbus_regs.data[7:0];
+        default: begin end  // 5: the clock enable's phase, written in jt51_cen
+        endcase
+    end
+end
+
+// Savestate registers: reads and acks (the writes are in the block above)
+always @(posedge clk) begin
+    ssbus_regs.setup(SSIDX_SOUND_REGS, 6, 2);
+
+    if (ssbus_regs.access(SSIDX_SOUND_REGS)) begin
+        if (ssbus_regs.write) begin
+            ssbus_regs.write_ack(SSIDX_SOUND_REGS);
+        end else if (ssbus_regs.read) begin
+            case (ssbus_regs.addr[2:0])
+            3'd0: ssbus_regs.read_response(SSIDX_SOUND_REGS, { 56'd0, snd_latch });
+            3'd1: ssbus_regs.read_response(SSIDX_SOUND_REGS, { 60'd0, snd_latch_ready, z80_nmi, sample_play, z80_iorq_n_old });
+            3'd2: ssbus_regs.read_response(SSIDX_SOUND_REGS, { 50'd0, nmi_counter });
+            3'd3: ssbus_regs.read_response(SSIDX_SOUND_REGS, { 46'd0, sample_addr });
+            3'd4: ssbus_regs.read_response(SSIDX_SOUND_REGS, { 56'd0, sample_out });
+            default: ssbus_regs.read_response(SSIDX_SOUND_REGS, { 50'd0, jt51_cen_state });
+            endcase
         end
     end
 end

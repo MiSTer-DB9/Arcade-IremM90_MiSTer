@@ -56,9 +56,11 @@ module emu
     output        VGA_SCALER, // Force VGA scaler
     output        VGA_DISABLE,
 
-    input  [11:0] HDMI_WIDTH,
-    input  [11:0] HDMI_HEIGHT,
-    output        HDMI_FREEZE,
+	input  [11:0] HDMI_WIDTH,
+	input  [11:0] HDMI_HEIGHT,
+	output        HDMI_FREEZE,
+	output        HDMI_BLACKOUT,
+	output        HDMI_BOB_DEINT,
 
 `ifdef MISTER_FB
     // Use framebuffer in DDRAM (USE_FB=1 in qsf)
@@ -190,11 +192,12 @@ assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign CLK_VIDEO = clk_sys;
 
-assign DDRAM_CLK = clk_sys;
 
 assign VGA_F1 = 0;
 assign VGA_SCALER = 0;
 assign VGA_DISABLE = 0;
+assign HDMI_BLACKOUT = 0;
+assign HDMI_BOB_DEINT = 0;
 
 assign AUDIO_S = 1;
 assign AUDIO_MIX = 0;
@@ -205,9 +208,6 @@ assign BUTTONS = 0;
 
 //////////////////////////////////////////////////////////////////
 
-wire [1:0] ar = status[2:1];
-wire [2:0] scandoubler_fx = status[31:29];
-wire [1:0] scale = status[6:5];
 wire pause_in_osd = status[7];
 wire system_pause;
 
@@ -216,9 +216,10 @@ assign HDMI_FREEZE = 0; //system_pause;
 wire [1:0] dbg_en_layers = ~status[65:64];
 wire dbg_solid_sprites = status[67];
 
-`include "build_id.v" 
+`include "build_id.v"
+localparam [63:0] SS_VERSION = 64'(`BUILD_DATE);
 localparam CONF_STR = {
-    "IremM90;;",
+    "IremM90;SS3E000000:400000;",
     "-;",
     "P1,Video Settings;",
     "P1O[2:1],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
@@ -236,6 +237,11 @@ localparam CONF_STR = {
     "-;",
     "O[8],Autosave Score Data,Off,On;",
     "-;",
+    "O[42:41],Savestate Slot,1,2,3,4;",
+    "O[40],Autoincrement Slot,Off,On;",
+    "R[43],Save state (Alt-F1);",
+    "R[44],Restore state (F1);",
+    "-;",
     "DIP;",
     "-;",
     "P2,Debug;",
@@ -250,6 +256,20 @@ localparam CONF_STR = {
     // [MiSTer-DB9-Pro END]
     "-;",
     "T[0],Reset;",
+    "I,",
+    "Slot=DPAD|Save/Load=Start+DPAD,",
+    "Active Slot 1,",
+    "Active Slot 2,",
+    "Active Slot 3,",
+    "Active Slot 4,",
+    "Save to state 1,",
+    "Restore state 1,",
+    "Save to state 2,",
+    "Restore state 2,",
+    "Save to state 3,",
+    "Restore state 3,",
+    "Save to state 4,",
+    "Restore state 4;",
     "DEFMRA,/_Arcade/m90_test.mra;",
     "V,v",`BUILD_DATE
 };
@@ -258,6 +278,9 @@ wire        forced_scandoubler;
 wire  [1:0] buttons;
 wire [127:0] status;
 wire [10:0] ps2_key;
+
+wire        info_req;
+wire  [7:0] info_index;
 
 wire ioctl_rom_wait;
 wire ioctl_hs_upload_req;
@@ -382,9 +405,6 @@ wire [15:0] joystick_p2 = joydb_2ena ? (OSD_STATUS ? 16'b0 :
 wire [21:0] gamma_bus;
 wire        direct_video;
 wire        video_rotated;
-wire        no_rotate = ~status[10];
-wire        flip = 0;
-wire        rotate_ccw = 1;
 
 wire        autosave = status[8];
 
@@ -403,6 +423,10 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
     .buttons(buttons),
     .status(status),
     .status_menumask({direct_video}),
+    .status_in({status[127:43], ss_slot, status[40:0]}),
+    .status_set(ss_status_set),
+    .info_req(info_req),
+    .info(info_index),
 
     .ioctl_download(ioctl_download),
     .ioctl_upload(ioctl_upload),
@@ -463,6 +487,10 @@ wire [63:0] sdr_cpu_dout;
 wire [24:0] sdr_cpu_addr;
 wire sdr_cpu_req;
 
+wire [63:0] sdr_sample_dout;
+wire [24:0] sdr_sample_addr;
+wire sdr_sample_req, sdr_sample_rdy;
+
 reg [24:0] sdr_rom_addr;
 reg [15:0] sdr_rom_data;
 reg [1:0] sdr_rom_be;
@@ -500,10 +528,10 @@ sdram sdram
     .ch1_ready(sdr_bg_rdy),
     .ch1_64bit(sdr_bg_64bit),
 
-    .ch2_addr(0),
-    .ch2_dout(),
-    .ch2_req(0),
-    .ch2_ready(),
+    .ch2_addr(sdr_sample_addr[24:1]),
+    .ch2_dout(sdr_sample_dout),
+    .ch2_req(sdr_sample_req),
+    .ch2_ready(sdr_sample_rdy),
 
     // multiplexed with rom download and cpu read/writes
     .ch3_addr(sdr_ch3_addr[24:1]),
@@ -525,17 +553,35 @@ wire rom_data_wait;
 wire rom_data_strobe;
 wire [7:0] rom_data;
 
-wire   [7:0] ROTATE_DDRAM_BURSTCNT, ROM_DDRAM_BURSTCNT;
-wire  [28:0] ROTATE_DDRAM_ADDR, ROM_DDRAM_ADDR;
-wire         ROTATE_DDRAM_RD, ROM_DDRAM_RD;
-wire   [7:0] ROTATE_DDRAM_BE, ROM_DDRAM_BE;
-wire         ROTATE_DDRAM_WE, ROM_DDRAM_WE;
+wire   [7:0] ROM_DDRAM_BURSTCNT;
+wire  [28:0] ROM_DDRAM_ADDR;
+wire         ROM_DDRAM_RD;
+wire   [7:0] ROM_DDRAM_BE;
+wire         ROM_DDRAM_WE;
 
-assign DDRAM_BURSTCNT = rom_load_busy ? ROM_DDRAM_BURSTCNT : ROTATE_DDRAM_BURSTCNT;
-assign DDRAM_ADDR     = rom_load_busy ? ROM_DDRAM_ADDR     : ROTATE_DDRAM_ADDR;
-assign DDRAM_RD       = rom_load_busy ? ROM_DDRAM_RD       : ROTATE_DDRAM_RD;
-assign DDRAM_BE       = rom_load_busy ? ROM_DDRAM_BE       : ROTATE_DDRAM_BE;
-assign DDRAM_WE       = rom_load_busy ? ROM_DDRAM_WE       : ROTATE_DDRAM_WE;
+// DDR has three users: the ROM download (while it runs, the core is held in reset), then the
+// savestate streamer (first, while it holds `acquire`) and the rotation framebuffer, through
+// ddr_mux.
+ddr_if ddr_ss(), ddr_rotate(), ddr_host();
+
+ddr_mux ddr_mux(
+    .clk(clk_sys),
+    .x(ddr_host),
+    .a(ddr_ss),
+    .b(ddr_rotate)
+);
+
+assign ddr_host.rdata = DDRAM_DOUT;
+assign ddr_host.rdata_ready = DDRAM_DOUT_READY & ~rom_load_busy;
+assign ddr_host.busy = DDRAM_BUSY;
+
+assign DDRAM_CLK      = clk_sys;
+assign DDRAM_BURSTCNT = rom_load_busy ? ROM_DDRAM_BURSTCNT : ddr_host.burstcnt;
+assign DDRAM_ADDR     = rom_load_busy ? ROM_DDRAM_ADDR     : ddr_host.addr[31:3];
+assign DDRAM_RD       = rom_load_busy ? ROM_DDRAM_RD       : ddr_host.read;
+assign DDRAM_BE       = rom_load_busy ? ROM_DDRAM_BE       : ddr_host.byteenable;
+assign DDRAM_WE       = rom_load_busy ? ROM_DDRAM_WE       : ddr_host.write;
+assign DDRAM_DIN      = ddr_host.wdata;
 
 ddr_download_adaptor ddr_download(
     .clk(clk_sys),
@@ -548,19 +594,19 @@ ddr_download_adaptor ddr_download(
     .ioctl_wait(ioctl_rom_wait),
 
     .busy(rom_load_busy),
-    
+
     .data_wait(rom_data_wait),
     .data_strobe(rom_data_strobe),
     .data(rom_data),
 
-	.DDRAM_BUSY,
-	.DDRAM_DOUT,
+    .DDRAM_BUSY,
+    .DDRAM_DOUT,
     .DDRAM_DOUT_READY,
-	.DDRAM_BURSTCNT(ROM_DDRAM_BURSTCNT),
-	.DDRAM_ADDR(ROM_DDRAM_ADDR),
-	.DDRAM_BE(ROM_DDRAM_BE),
-	.DDRAM_WE(ROM_DDRAM_WE),
-	.DDRAM_RD(ROM_DDRAM_RD)
+    .DDRAM_BURSTCNT(ROM_DDRAM_BURSTCNT),
+    .DDRAM_ADDR(ROM_DDRAM_ADDR),
+    .DDRAM_BE(ROM_DDRAM_BE),
+    .DDRAM_WE(ROM_DDRAM_WE),
+    .DDRAM_RD(ROM_DDRAM_RD)
 );
 
 rom_loader rom_loader(
@@ -587,7 +633,7 @@ rom_loader rom_loader(
 
 
 // DIP SWITCHES
-reg [7:0] dip_sw[8];	// Active-LOW
+reg [7:0] dip_sw[8];    // Active-LOW
 always @(posedge clk_sys) begin
     if(ioctl_wr && (ioctl_index==254) && !ioctl_addr[24:3])
         dip_sw[ioctl_addr[2:0]] <= ioctl_dout;
@@ -638,15 +684,12 @@ wire m_pause    = joystick_combined[13] | key_pause;
 
 wire [7:0] core_r, core_g, core_b;
 wire core_hb, core_vb, core_hs, core_vs;
-wire [7:0] shrink_r, shrink_g, shrink_b;
-wire shrink_hb, shrink_vb, shrink_hs, shrink_vs;
-wire resync_hs, resync_vs;
-wire ce_pix;
+wire core_ce_pix;
 
-m90 m90(
+m90 #(.SS_VERSION(SS_VERSION)) m90(
     .clk_sys(clk_sys),
     .clk_ram(clk_ram),
-    .ce_pix(ce_pix),
+    .ce_pix(core_ce_pix),
     .reset_n(~reset),
     .HBlank(core_hb),
     .VBlank(core_vb),
@@ -662,12 +705,12 @@ m90 m90(
 
     .coin({m_coin4, m_coin3, m_coin2, m_coin1}),
     .start_buttons({m_start4, m_start3, m_start2, m_start1}),
-    
+
     .p1_input(merged_p1[9:0]),
     .p2_input(merged_p2[9:0]),
     .p3_input(merged_p3[9:0]),
     .p4_input(merged_p4[9:0]),
-   
+
     .dip_sw({dip_sw[2], dip_sw[1], dip_sw[0]}),
 
     .sdr_bg_addr(sdr_bg_addr),
@@ -681,6 +724,11 @@ m90 m90(
     .sdr_cpu_req(sdr_cpu_req),
     .sdr_cpu_rdy(sdr_cpu_rdy),
 
+    .sdr_sample_addr(sdr_sample_addr),
+    .sdr_sample_dout(sdr_sample_dout),
+    .sdr_sample_req(sdr_sample_req),
+    .sdr_sample_rdy(sdr_sample_rdy),
+
     .clk_bram(clk_sys),
     .bram_addr(bram_addr),
     .bram_data(bram_data),
@@ -689,14 +737,14 @@ m90 m90(
 
     .ioctl_download(ioctl_download),
     .ioctl_index(ioctl_index),
-	.ioctl_wr(ioctl_wr),
-	.ioctl_addr(ioctl_addr),
-	.ioctl_dout(ioctl_dout),
-	
+    .ioctl_wr(ioctl_wr),
+    .ioctl_addr(ioctl_addr),
+    .ioctl_dout(ioctl_dout),
+
     .ioctl_upload(ioctl_upload),
     .ioctl_upload_index(ioctl_upload_index),
-	.ioctl_din(ioctl_m90_din),
-	.ioctl_rd(ioctl_rd),
+    .ioctl_din(ioctl_m90_din),
+    .ioctl_rd(ioctl_rd),
     .ioctl_upload_req(ioctl_m90_upload_req),
 
     .pause_rq(system_pause),
@@ -710,103 +758,98 @@ m90 m90(
     .hs_read,
 
     .dbg_en_layers(dbg_en_layers),
-    .dbg_solid_sprites(dbg_solid_sprites)
+    .dbg_solid_sprites(dbg_solid_sprites),
+
+    .ddr(ddr_ss),
+    .ss_index(ss_slot),
+    .ss_do_save(ss_save),
+    .ss_do_restore(ss_load),
+    .ss_state_out()
 );
 
-wire enable_vshrink = status[11];
-vshrink vshrink(
-    .clk(CLK_VIDEO),
-    .ce_pix,
 
-    .enable(enable_vshrink),
-    .debug(0),
+wire          enable_vshrink = status[11];
+wire [4:0]    hoffset        = status[21:17];
+wire [4:0]    voffset        = status[26:22];
+wire          rotate         = status[10];
+wire [1:0]    ar             = status[2:1];
+wire [2:0]    scandoubler_fx = status[31:29];
+wire [1:0]    scale          = status[6:5];
 
-    .hs_in(core_hs),
-    .vs_in(core_vs),
-    .hb_in(core_hb),
-    .vb_in(core_vb),
-    .r_in(core_r),
-    .g_in(core_g),
-    .b_in(core_b),
+wire [28:0] rot_ddram_addr;
+assign ddr_rotate.addr = {rot_ddram_addr, 3'b000};
+assign ddr_rotate.acquire = 0;
 
-    .hs_out(shrink_hs),
-    .vs_out(shrink_vs),
-    .hb_out(shrink_hb),
-    .vb_out(shrink_vb),
-    .r_out(shrink_r),
-    .g_out(shrink_g),
-    .b_out(shrink_b)
+irem_video irem_video(
+    .CLK_VIDEO,
+
+    .enable_vshrink, .hoffset, .voffset,
+
+    .forced_scandoubler, .scandoubler_fx,
+    .ar, .scale,
+
+    .rotate, .rotate_ccw(1), .flip(0),
+    .video_rotated,
+
+    .core_ce_pix,
+    .core_hs, .core_vs, .core_hb, .core_vb,
+    .core_r, .core_g, .core_b,
+
+    .HDMI_WIDTH, .HDMI_HEIGHT,
+    .VIDEO_ARX, .VIDEO_ARY,
+
+    .gamma_bus,
+
+    .FB_EN, .FB_FORMAT,
+    .FB_WIDTH, .FB_HEIGHT,
+    .FB_BASE, .FB_STRIDE,
+    .FB_VBL, .FB_LL,
+
+    .DDRAM_BUSY(ddr_rotate.busy),
+    .DDRAM_BURSTCNT(ddr_rotate.burstcnt),
+    .DDRAM_ADDR(rot_ddram_addr),
+    .DDRAM_DIN(ddr_rotate.wdata),
+    .DDRAM_BE(ddr_rotate.byteenable),
+    .DDRAM_WE(ddr_rotate.write),
+    .DDRAM_RD(ddr_rotate.read),
+
+    .CE_PIXEL,
+    .VGA_R, .VGA_G, .VGA_B,
+    .VGA_HS, .VGA_VS, .VGA_DE,
+    .VGA_SL
 );
 
-// H/V offset
-wire [4:0]	hoffset = status[21:17];
-wire [4:0]	voffset = status[26:22];
-jtframe_resync #(5) jtframe_resync
+///////////////////      SAVESTATES        //////////////////
+// OSD: slot, autoincrement, R[43] save / R[44] restore; hotkeys Alt-F1 save, F1 restore;
+// the SS button (joystick bit 14) with the D-pad picks a slot, with Start+D-pad saves/loads.
+
+wire ss_load, ss_save;
+wire [1:0] ss_slot;
+wire ss_status_set;
+
+savestate_ui #(.INFO_TIMEOUT_BITS(25)) savestate_ui
 (
-	.clk(CLK_VIDEO),
-	.pxl_cen(ce_pix),
-	.hs_in(shrink_hs),
-	.vs_in(shrink_vs),
-	.LVBL(~shrink_vb),
-	.LHBL(~shrink_hb),
-	.hoffset(-hoffset), // flip the sign
-	.voffset(-voffset),
-	.hs_out(resync_hs),
-	.vs_out(resync_vs)
+    .clk            (clk_sys),
+    .ps2_key        (ps2_key[10:0]),
+    .allow_ss       (1),
+    .joySS          (joystick_combined[14]),
+    .joyRight       (joystick_combined[0]),
+    .joyLeft        (joystick_combined[1]),
+    .joyDown        (joystick_combined[2]),
+    .joyUp          (joystick_combined[3]),
+    .joyStart       (joystick_combined[10]),
+    .joyRewind      (0),
+    .rewindEnable   (0),
+    .status_slot    (status[42:41]),
+    .autoincslot    (status[40]),
+    .OSD_saveload   (status[44:43]),
+    .ss_save        (ss_save),
+    .ss_load        (ss_load),
+    .ss_info_req    (info_req),
+    .ss_info        (info_index),
+    .statusUpdate   (ss_status_set),
+    .selected_slot  (ss_slot)
 );
-
-wire VGA_DE_MIXER;
-
-wire [2:0] sl = scandoubler_fx ? scandoubler_fx - 1'd1 : 3'd0;
-wire use_scandoubler = scandoubler_fx || forced_scandoubler;
-
-assign VGA_SL  = sl[1:0];
-
-video_mixer #(.LINE_LENGTH(324), .HALF_DEPTH(0), .GAMMA(1)) video_mixer
-(
-	.CLK_VIDEO(CLK_VIDEO),
-	.ce_pix(ce_pix),
-	.CE_PIXEL(CE_PIXEL),
-
-	.scandoubler(use_scandoubler),
-	.hq2x(scandoubler_fx == 1),
-	.gamma_bus(gamma_bus),
-
-	.HBlank(shrink_hb),
-	.VBlank(shrink_vb),
-	.HSync(resync_hs),
-	.VSync(resync_vs),
-
-	.R(shrink_r),
-	.G(shrink_g),
-	.B(shrink_b),
-
-	.VGA_R(VGA_R),
-	.VGA_G(VGA_G),
-	.VGA_B(VGA_B),
-	.VGA_VS(VGA_VS),
-	.VGA_HS(VGA_HS),
-	.VGA_DE(VGA_DE_MIXER)
-);
-
-video_freak video_freak(
-    .CLK_VIDEO(CLK_VIDEO),
-    .CE_PIXEL(CE_PIXEL),
-    .VGA_VS(VGA_VS),
-    .HDMI_WIDTH(HDMI_WIDTH),
-    .HDMI_HEIGHT(HDMI_HEIGHT),
-    .VGA_DE(VGA_DE),
-    .VIDEO_ARX(VIDEO_ARX),
-    .VIDEO_ARY(VIDEO_ARY),
-
-    .VGA_DE_IN(VGA_DE_MIXER),
-    .ARX((!ar) ? ( no_rotate ? 12'd4 : 12'd3 ) : (ar - 1'd1)),
-    .ARY((!ar) ? ( no_rotate ? 12'd3 : 12'd4 ) : 12'd0),
-    .CROP_SIZE(0),
-    .CROP_OFF(0),
-    .SCALE(scale)
-);
-
 
 pause pause(
     .clk_sys(clk_sys),
@@ -818,20 +861,7 @@ pause pause(
     .OSD_STATUS(OSD_STATUS)
 );
 
-screen_rotate screen_rotate(
-    .DDRAM_CLK(), // it's clk_sys and clk_video
-    .DDRAM_BUSY,
-    .DDRAM_BURSTCNT(ROTATE_DDRAM_BURSTCNT),
-    .DDRAM_ADDR(ROTATE_DDRAM_ADDR),
-    .DDRAM_DIN,
-    .DDRAM_BE(ROTATE_DDRAM_BE),
-    .DDRAM_WE(ROTATE_DDRAM_WE),
-    .DDRAM_RD(ROTATE_DDRAM_RD),
-    .*
-);
-
 //HISCORE
-
 wire [19:0]     hs_address;
 wire [7:0]      hs_din;
 wire [7:0]      hs_dout;
@@ -850,23 +880,23 @@ hiscore #(
                 .HS_ADDRESSWIDTH(20),
                 .CFG_LENGTHWIDTH(2)
 ) hi (
-        .*,
-        .ioctl_upload_req(ioctl_hs_upload_req),
-        .clk(clk_sys),
-        .paused(cpu_paused),
-        .autosave(status[8]),
-        .ram_address(hs_address),
-        .v_sync(core_vs),
-        .data_ready(hs_data_ready),
-        .data_from_ram(hs_dout),
-        .data_to_ram(hs_din),
-        .data_from_hps(ioctl_dout),
-        .data_to_hps(ioctl_hs_din),
-        .ram_write(hs_write),
-        .ram_read(hs_read),
-        .ram_intent_read(),
-        .ram_intent_write(),
-        .pause_cpu(hs_pause),
-        .configured(hs_configured)
+    .*,
+    .ioctl_upload_req(ioctl_hs_upload_req),
+    .clk(clk_sys),
+    .paused(cpu_paused),
+    .autosave(status[8]),
+    .ram_address(hs_address),
+    .v_sync(core_vs),
+    .data_ready(hs_data_ready),
+    .data_from_ram(hs_dout),
+    .data_to_ram(hs_din),
+    .data_from_hps(ioctl_dout),
+    .data_to_hps(ioctl_hs_din),
+    .ram_write(hs_write),
+    .ram_read(hs_read),
+    .ram_intent_read(),
+    .ram_intent_write(),
+    .pause_cpu(hs_pause),
+    .configured(hs_configured)
 );
 endmodule

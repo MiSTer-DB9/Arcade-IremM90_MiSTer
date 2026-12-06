@@ -16,6 +16,8 @@
 //  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //============================================================================
 
+import board_pkg::*;
+
 module GA25(
     input clk,
     input clk_ram,
@@ -28,12 +30,13 @@ module GA25(
     input reset,
 
     input mem_cs,
+    input cpu_cycle,    // a VRAM bus cycle, from its start (/MREQ) to its end
     input mem_wr,
     input mem_rd,
     input io_wr,
     input io_rd,
 
-    output busy,
+    output mem_ready,
 
     input [15:0] addr,
     input [15:0] cpu_din,
@@ -54,8 +57,14 @@ module GA25(
 
     output reg [10:0] color_out,
 
+    output [9:0] hpos,  // the beam position, for the savestate pause point
+    output [9:0] vpos,
+
     input [1:0] dbg_en_layers,
-    input dbg_solid_sprites
+    input dbg_solid_sprites,
+
+    ssbus_if.slave ssbus_vram,
+    ssbus_if.slave ssbus_regs
 );
 
 // VRAM
@@ -64,12 +73,29 @@ reg [15:0] vram_data;
 wire [15:0] vram_q;
 reg vram_we;
 
+// the savestate streamer takes the port while it reads or writes this section (the core is paused)
+wire [14:0] vram_addr_ss;
+wire [15:0] vram_data_ss;
+wire vram_we_ss;
+
+ram_ss_adaptor #(.WIDTH(16), .WIDTHAD(15), .SS_IDX(SSIDX_VRAM)) vram_ss(
+    .clk(clk),
+    .wren_in(vram_we),
+    .addr_in(vram_addr),
+    .data_in(vram_data),
+    .wren_out(vram_we_ss),
+    .addr_out(vram_addr_ss),
+    .data_out(vram_data_ss),
+    .q(vram_q),
+    .ssbus(ssbus_vram)
+);
+
 singleport_ram #(.widthad(15), .width(16), .name("VRAM")) vram(
     .clock(clk),
-    .address(vram_addr),
+    .address(vram_addr_ss),
     .q(vram_q),
-    .wren(vram_we),
-    .data(vram_data)
+    .wren(vram_we_ss),
+    .data(vram_data_ss)
 );
 
 //// VIDEO TIMING
@@ -77,6 +103,9 @@ reg [9:0] hcnt, vcnt;
 reg vpulse, hpulse;
 
 wire [9:0] VE = vcnt ^ {1'b0, {9{NL}}};
+
+assign hpos = hcnt;
+assign vpos = vcnt;
 
 always_ff @(posedge clk) begin
     bit _hblank, _vblank;
@@ -136,7 +165,7 @@ ga25_sdram sdram(
     .sdr_data,
     .sdr_req,
     .sdr_rdy,
-    .sdr_64bit,
+    .sdr_64bit
 );
 
 //// MEMORY ACCESS
@@ -157,6 +186,7 @@ reg [15:0] vram_latch;
 
 reg [1:0] cpu_access_rq;
 reg cpu_access_we;
+reg [14:0] cpu_access_addr;
 reg [15:0] cpu_access_din;
 
 reg [47:0] control_save_0[512];
@@ -166,8 +196,15 @@ reg [47:0] control_restore[2];
 
 reg rowscroll_active;
 
-assign busy = |cpu_access_rq;
-reg prev_access;
+wire busy = |cpu_access_rq;
+reg access_taken;
+
+// The CPU's VRAM cycles have a slot each 16 ce (mem_cyc 14). A cycle, read or write, is held
+// (READY low) until the second slot point after it starts, as on the board: served at its first
+// slot, released one slot later. A read also waits for its datum. A write's strobe falls after
+// the release, so it is posted, and written at the next slot.
+reg [1:0] cpu_cycle_slots;
+assign mem_ready = cpu_cycle_slots == 2'd2 & ~(mem_rd & (~access_taken | busy));
 
 assign ce_pix = ce & ~mem_cyc[0];
 
@@ -197,14 +234,22 @@ always_ff @(posedge clk) begin
         rowscroll_active <= 0;
 
     end else begin
-        prev_access <= mem_cs & (mem_rd | mem_wr);
-        if (mem_cs & (mem_rd | mem_wr) & ~busy & ~prev_access) begin
+        // each strobe is taken once, when the previous access is done; a write is posted (the
+        // CPU does not wait for it), so its address and datum are latched here
+        if (~(mem_cs & (mem_rd | mem_wr))) begin
+            access_taken <= 0;
+        end else if (~busy & ~access_taken) begin
+            access_taken <= 1;
             cpu_access_rq <= 2'd2;
             cpu_access_we <= mem_wr;
             cpu_access_din <= cpu_din;
+            cpu_access_addr <= addr[15:1];
         end
         
         vram_we <= 0;
+
+        if (~cpu_cycle) cpu_cycle_slots <= 2'd0;
+        else if (ce && mem_cyc == 4'd14 && cpu_cycle_slots != 2'd2) cpu_cycle_slots <= cpu_cycle_slots + 2'd1;
 
         if (ce) begin
             obj_sel <= 3'b000;
@@ -254,7 +299,7 @@ always_ff @(posedge clk) begin
                 end
                 4'd2: begin
                     if (rowscroll_active) begin
-                        vram_addr <= 15'h7c00 + VE[7:0];
+                        vram_addr <= 15'h7c00 + VE[8:0];
                     end else begin
                         vram_addr <= layer_vram_addr[0] | 15'd1;
                         layer_load[0] <= 1;
@@ -298,7 +343,7 @@ always_ff @(posedge clk) begin
                 end
                 4'd10: begin
                     if (rowscroll_active) begin
-                        vram_addr <= 15'h7e00 + VE[7:0];
+                        vram_addr <= 15'h7e00 + VE[8:0];
                     end else begin
                         vram_addr <= layer_vram_addr[1] | 15'd1;
                         layer_load[1] <= 1;
@@ -319,14 +364,14 @@ always_ff @(posedge clk) begin
                     obj_addr <= obj_addr + 15'd1;
                 end
                 4'd14: begin
-                    vram_addr <= addr[15:1];
+                    vram_addr <= cpu_access_addr;
                     vram_we <= cpu_access_we;
                     vram_data <= cpu_access_din;
                     if (cpu_access_rq == 2'd2) cpu_access_rq <= 2'd1;
                 end
                 4'd15: begin
-                    cpu_dout <= vram_q;
                     if (cpu_access_rq == 2'd1) begin
+                        cpu_dout <= vram_q;
                         cpu_access_rq <= 2'd0;
                         cpu_access_we <= 0;
                     end
@@ -349,12 +394,47 @@ always_ff @(posedge clk) begin
             endcase
         end
 
+        // savestate restore (the CPU is parked, so there is no io_wr)
+        if (ssbus_regs.access(SSIDX_GA25_REGS) & ssbus_regs.write) begin
+            case (ssbus_regs.addr[2:0])
+            3'd0: y_ofs[0] <= ssbus_regs.data[9:0];
+            3'd1: x_ofs[0] <= ssbus_regs.data[9:0];
+            3'd2: y_ofs[1] <= ssbus_regs.data[9:0];
+            3'd3: x_ofs[1] <= ssbus_regs.data[9:0];
+            3'd4: control[0] <= ssbus_regs.data[7:0];
+            3'd5: control[1] <= ssbus_regs.data[7:0];
+            default: vid_ctrl <= ssbus_regs.data[7:0];
+            endcase
+        end
+
         if (hcnt == 10'd104 && ~paused) begin // end of hblank
             control_save_0[vcnt] <= { y_ofs[0], x_ofs[0], control[0], rowselect[0], rowscroll[0] };
             control_save_1[vcnt] <= { y_ofs[1], x_ofs[1], control[1], rowselect[1], rowscroll[1] };
         end else if (paused) begin
             control_restore[0] <= control_save_0[vcnt];
             control_restore[1] <= control_save_1[vcnt];
+        end
+    end
+end
+
+// Savestate registers: reads and acks (the writes are in the block above). rowscroll, rowselect
+// and the object fetch are reloaded from VRAM every line, so they are not saved.
+always_ff @(posedge clk) begin
+    ssbus_regs.setup(SSIDX_GA25_REGS, 7, 1);
+
+    if (ssbus_regs.access(SSIDX_GA25_REGS)) begin
+        if (ssbus_regs.write) begin
+            ssbus_regs.write_ack(SSIDX_GA25_REGS);
+        end else if (ssbus_regs.read) begin
+            case (ssbus_regs.addr[2:0])
+            3'd0: ssbus_regs.read_response(SSIDX_GA25_REGS, { 54'd0, y_ofs[0] });
+            3'd1: ssbus_regs.read_response(SSIDX_GA25_REGS, { 54'd0, x_ofs[0] });
+            3'd2: ssbus_regs.read_response(SSIDX_GA25_REGS, { 54'd0, y_ofs[1] });
+            3'd3: ssbus_regs.read_response(SSIDX_GA25_REGS, { 54'd0, x_ofs[1] });
+            3'd4: ssbus_regs.read_response(SSIDX_GA25_REGS, { 56'd0, control[0] });
+            3'd5: ssbus_regs.read_response(SSIDX_GA25_REGS, { 56'd0, control[1] });
+            default: ssbus_regs.read_response(SSIDX_GA25_REGS, { 56'd0, vid_ctrl });
+            endcase
         end
     end
 end

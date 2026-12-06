@@ -75,6 +75,23 @@ module singleport_ram #(
 
 );
 
+`ifdef VERILATOR
+// Behavioural model for simulation (altsyncram is Quartus-only).
+// Address and output registered, matching outdata_reg_a = "CLOCK0": read data appears two
+// clocks after the address (the address register, then the output register).
+reg [width-1:0] ram[(2**widthad)-1:0];
+reg [width-1:0] q0;
+
+always @(posedge clock) begin
+    if (wren) begin
+        ram[address] <= data;
+        q0 <= data;
+    end else begin
+        q0 <= ram[address];
+    end
+    q <= q0;
+end
+`else
 altsyncram	altsyncram_component (
             .address_a (address),
             .clock0 (clock),
@@ -115,6 +132,7 @@ defparam
     altsyncram_component.widthad_a = widthad,
     altsyncram_component.width_a = width,
     altsyncram_component.width_byteena_a = 1;
+`endif
 
 
 endmodule
@@ -131,6 +149,19 @@ module singleport_unreg_ram #(
     output  wire    [width-1:0]    q
 );
 
+`ifdef VERILATOR
+// Behavioural model for simulation (altsyncram is Quartus-only).
+// Address registered, output unregistered (outdata_reg_a = "UNREGISTERED").
+reg [width-1:0] ram[(2**widthad)-1:0];
+reg [widthad-1:0] address_r;
+
+always @(posedge clock) begin
+    if (wren) ram[address] <= data;
+    address_r <= address;
+end
+
+assign q = ram[address_r];
+`else
 altsyncram	altsyncram_component (
             .address_a (address),
             .clock0 (clock),
@@ -171,5 +202,6 @@ defparam
     altsyncram_component.widthad_a = widthad,
     altsyncram_component.width_a = width,
     altsyncram_component.width_byteena_a = 1;
+`endif
 
 endmodule
